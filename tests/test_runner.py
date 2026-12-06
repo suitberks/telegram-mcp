@@ -775,3 +775,164 @@ async def test_periodic_catch_up_skips_disconnected_clients_and_survives_errors(
 
     assert down.catch_ups == 0
     assert failing.catch_ups >= 2  # an error does not stop the loop
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (None, ""),
+        ("", ""),
+        ("  Пептиды  ", "Пептиды"),
+    ],
+)
+def test_allowed_folder_title(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("TELEGRAM_ALLOWED_FOLDER", raising=False)
+    else:
+        monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDER", raw)
+    assert runner._allowed_folder_title() == expected
+
+
+def _folder(title, include=(), pinned=(), exclude=()):
+    return runner.types.DialogFilter(
+        id=2,
+        title=runner.types.TextWithEntities(text=title, entities=[]),
+        pinned_peers=list(pinned),
+        include_peers=list(include),
+        exclude_peers=list(exclude),
+    )
+
+
+def test_folder_chat_ids_takes_marked_ids_of_pinned_and_included_chats():
+    folder = _folder(
+        "Пептиды",
+        include=[
+            runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1),
+            runner.types.InputPeerChat(chat_id=4695079644),
+        ],
+        pinned=[runner.types.InputPeerChannel(channel_id=5819785673, access_hash=2)],
+        exclude=[runner.types.InputPeerChannel(channel_id=2328012605, access_hash=3)],
+    )
+    other = _folder("Other", include=[runner.types.InputPeerUser(user_id=42, access_hash=4)])
+
+    assert runner._folder_chat_ids([other, folder], "Пептиды") == [
+        -1005819785673,
+        -1003761286155,
+        -4695079644,
+    ]
+
+
+def test_folder_chat_ids_is_none_without_a_matching_folder():
+    assert runner._folder_chat_ids([runner.types.DialogFilterDefault()], "Пептиды") is None
+
+
+class _FolderClient:
+    def __init__(self, filters=None, error=None, connected=True):
+        self.filters = filters
+        self.error = error
+        self.connected = connected
+
+    def is_connected(self):
+        return self.connected
+
+    async def __call__(self, request):
+        if self.error:
+            raise self.error
+        return SimpleNamespace(filters=self.filters)
+
+
+@pytest.mark.asyncio
+async def test_sync_folder_allowlist_applies_folder_chats(monkeypatch):
+    folder = _folder(
+        "Пептиды", include=[runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1)]
+    )
+    monkeypatch.setattr(runner, "clients", {"default": _FolderClient([folder])})
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", runner._FOLDER_ALLOWLIST_DENY_ALL)
+
+    await runner._sync_folder_allowlist("Пептиды")
+
+    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155"
+    assert runtime_module.is_chat_allowed(-1003761286155)
+    assert not runtime_module.is_chat_allowed(-1005819785673)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters", [[], [_folder("Пептиды")]])
+async def test_sync_folder_allowlist_hides_every_chat_without_folder_chats(monkeypatch, filters):
+    monkeypatch.setattr(runner, "clients", {"default": _FolderClient(filters)})
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1003761286155")
+
+    await runner._sync_folder_allowlist("Пептиды")
+
+    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == runner._FOLDER_ALLOWLIST_DENY_ALL
+    assert not runtime_module.is_chat_allowed(-1003761286155)
+
+
+@pytest.mark.asyncio
+async def test_sync_folder_allowlist_keeps_previous_list_when_request_fails(monkeypatch):
+    monkeypatch.setattr(
+        runner, "clients", {"default": _FolderClient(error=ConnectionError("gone"))}
+    )
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1003761286155")
+
+    await runner._sync_folder_allowlist("Пептиды")
+
+    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155"
+
+
+@pytest.mark.asyncio
+async def test_periodic_folder_allowlist_picks_up_folder_changes(monkeypatch):
+    client = _FolderClient([_folder("Пептиды")])
+    monkeypatch.setattr(runner, "clients", {"default": client})
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", runner._FOLDER_ALLOWLIST_DENY_ALL)
+
+    task = asyncio.create_task(runner._periodic_folder_allowlist("Пептиды", 0.01))
+    client.filters = [
+        _folder(
+            "Пептиды",
+            include=[runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1)],
+        )
+    ]
+
+    async def _added():
+        while os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] != "-1003761286155":
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(_added(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _no_periodic_folder_allowlist(title, interval):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_start_folder_allowlist_replaces_static_list_with_folder_chats(monkeypatch):
+    folder = _folder(
+        "Пептиды", include=[runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1)]
+    )
+    monkeypatch.setattr(runner, "clients", {"default": _FolderClient([folder])})
+    monkeypatch.setattr(runner, "_periodic_folder_allowlist", _no_periodic_folder_allowlist)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDER", "Пептиды")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1005819785673")
+
+    await runner._start_folder_allowlist()
+
+    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155"
+
+
+@pytest.mark.asyncio
+async def test_start_folder_allowlist_hides_every_chat_when_first_read_fails(monkeypatch):
+    monkeypatch.setattr(
+        runner, "clients", {"default": _FolderClient(error=ConnectionError("gone"))}
+    )
+    monkeypatch.setattr(runner, "_periodic_folder_allowlist", _no_periodic_folder_allowlist)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDER", "Пептиды")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "")
+
+    await runner._start_folder_allowlist()
+
+    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == runner._FOLDER_ALLOWLIST_DENY_ALL
+    assert not runtime_module.is_chat_allowed(-1003761286155)

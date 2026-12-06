@@ -80,6 +80,79 @@ async def _periodic_catch_up(interval: float) -> None:
                 print(f"Update catch-up failed for '{label}': {exc}", file=sys.stderr)
 
 
+_FOLDER_ALLOWLIST_INTERVAL = 60.0
+# A marked ID no chat has: an allowlist of only this entry hides every chat.
+_FOLDER_ALLOWLIST_DENY_ALL = "0"
+
+
+def _allowed_folder_title() -> str:
+    """Title of the folder that drives the chat allowlist (TELEGRAM_ALLOWED_FOLDER); "" = off."""
+    return (os.getenv("TELEGRAM_ALLOWED_FOLDER") or "").strip()
+
+
+def _folder_chat_ids(filters, title: str) -> Optional[list[int]]:
+    """Marked IDs of the chats added to the folder named `title`, or None if there is none.
+
+    Only chats added to the folder by hand count. Rules such as "all groups" are not
+    expanded, and the folder's excluded chats are never allowed.
+    """
+    for folder in filters:
+        folder_title = getattr(folder, "title", None)
+        if isinstance(folder_title, types.TextWithEntities):
+            folder_title = folder_title.text
+        if folder_title != title:
+            continue
+        peers = list(getattr(folder, "pinned_peers", [])) + list(
+            getattr(folder, "include_peers", [])
+        )
+        return sorted({utils.get_peer_id(peer) for peer in peers})
+    return None
+
+
+async def _sync_folder_allowlist(title: str) -> None:
+    """Point TELEGRAM_ALLOWED_CHAT_IDS at the chats of the folder named `title`.
+
+    The allowlist is read from the environment on every check, so the change applies
+    without a restart. A missing or empty folder hides every chat. A failed request
+    keeps the previous list, which is deny-all until the first successful sync.
+    """
+    cl = clients.get("default")
+    if cl is None or not cl.is_connected():
+        return
+    try:
+        result = await cl(functions.messages.GetDialogFiltersRequest())
+    except Exception as exc:
+        print(f"Folder allowlist sync failed: {exc}", file=sys.stderr)
+        return
+    chat_ids = _folder_chat_ids(getattr(result, "filters", result), title)
+    if chat_ids is None:
+        print(f"Folder '{title}' not found; every chat is hidden.", file=sys.stderr)
+    value = ",".join(str(chat_id) for chat_id in chat_ids or []) or _FOLDER_ALLOWLIST_DENY_ALL
+    if os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS") != value:
+        os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] = value
+        print(f"Folder '{title}' allows {len(chat_ids or [])} chat(s).", file=sys.stderr)
+
+
+async def _periodic_folder_allowlist(title: str, interval: float) -> None:
+    """Re-read the allowlist folder every `interval` seconds."""
+    while True:
+        await asyncio.sleep(interval)
+        await _sync_folder_allowlist(title)
+
+
+async def _start_folder_allowlist() -> None:
+    """Read the allowlist folder before serving, then keep it in sync; no-op when unset.
+
+    The folder replaces any TELEGRAM_ALLOWED_CHAT_IDS. Until it is read, every chat is hidden.
+    """
+    title = _allowed_folder_title()
+    if not title:
+        return
+    os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] = _FOLDER_ALLOWLIST_DENY_ALL
+    await _sync_folder_allowlist(title)
+    asyncio.create_task(_periodic_folder_allowlist(title, _FOLDER_ALLOWLIST_INTERVAL))
+
+
 _MIN_CONNECTION_CHECK_INTERVAL = 30.0
 _CONNECTION_CHECK_TIMEOUT = 60.0
 _MAX_CONNECTION_RETRY_INTERVAL = 300.0
@@ -383,6 +456,8 @@ async def _main() -> None:
         catch_up_interval = _catch_up_interval()
         if catch_up_interval:
             asyncio.create_task(_periodic_catch_up(catch_up_interval))
+
+        await _start_folder_allowlist()
 
         transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
 

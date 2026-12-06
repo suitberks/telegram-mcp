@@ -955,6 +955,16 @@ IDs. It applies to `mark_messages_read`, including dry runs, `mark_as_read`, and
 `mark_topic_as_read` across all accounts. An empty or invalid list disables these methods.
 Leaving it unset preserves the existing read-status behavior.
 
+### Folder allowlist
+
+To manage the allowlist from Telegram itself, name a chat folder in `TELEGRAM_ALLOWED_FOLDER`:
+
+```env
+TELEGRAM_ALLOWED_FOLDER=Work
+```
+
+The server reads the folder before it starts serving and again every 60 seconds, and replaces `TELEGRAM_ALLOWED_CHAT_IDS` with the marked IDs of the chats added to it, so adding or removing a chat takes effect within a minute without a restart. Only chats added to the folder by hand count: rules such as "all groups" are not expanded, and excluded chats are never allowed. A missing or empty folder hides every chat, and so does a failed first read; a later failed read keeps the previous list. It applies to the default account.
+
 ### Forum topics
 
 An entry written as `<chat>:<topic id>` allows the chat, but only that forum topic (`1` is General). Several entries allow several topics of one chat; a plain entry for the same chat allows it whole again. Topic ids come from `list_topics`.

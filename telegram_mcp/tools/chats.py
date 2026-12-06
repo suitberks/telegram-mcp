@@ -783,7 +783,7 @@ async def list_chats(
         cl = get_client(account)
         await ensure_connected(cl)
         try:
-            if is_chat_blocklist_enabled():
+            if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
                 dialogs = []
                 async for dialog in cl.iter_dialogs(archived=archived):
                     if is_chat_allowed(get_marked_id(dialog.entity), dialog.entity):
@@ -801,13 +801,6 @@ async def list_chats(
         records = []
         for dialog in dialogs:
             entity = dialog.entity
-
-            if (
-                not is_chat_blocklist_enabled()
-                and is_chat_allowlist_enabled()
-                and not is_chat_allowed(get_marked_id(entity), entity)
-            ):
-                continue
 
             # Filter by type if requested
             current_type = get_entity_filter_type(entity)

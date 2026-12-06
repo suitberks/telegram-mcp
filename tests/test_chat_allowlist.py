@@ -57,8 +57,12 @@ class FakeAllowlistClient:
         self._dialogs = dialogs or []
         self._messages = messages_list or []
 
-    async def get_dialogs(self, *args, **kwargs):
-        return list(self._dialogs)
+    async def get_dialogs(self, *args, limit=None, **kwargs):
+        return list(self._dialogs[:limit])
+
+    async def iter_dialogs(self, *args, **kwargs):
+        for dialog in self._dialogs:
+            yield dialog
 
     async def get_messages(self, entity, limit=20, add_offset=0, search=None):
         if search:
@@ -468,6 +472,33 @@ async def test_list_chats_filters_out_unallowed_chats(monkeypatch):
     assert parsed[0]["title"] == "Public Dev"
     # Secret chat (-100222) must never be present
     assert not any(c.get("chat_id") == -100222 for c in parsed)
+
+
+@pytest.mark.asyncio
+async def test_list_chats_limit_counts_only_allowed_chats(monkeypatch):
+    secret_entity = SimpleNamespace(id=222, title="Private CEO", username="ceo_chat")
+    allowed_entity = SimpleNamespace(id=111, title="Public Dev", username="dev_chat")
+
+    d1 = FakeDialog(secret_entity, unread_count=5)
+    d2 = FakeDialog(allowed_entity, unread_count=2)
+    client = FakeAllowlistClient(dialogs=[d1, d2])
+
+    async def _fake_connected(cl):
+        pass
+
+    monkeypatch.setattr(chats, "get_client", lambda account=None: client)
+    monkeypatch.setattr(chats, "ensure_connected", _fake_connected)
+    monkeypatch.setattr(chats, "get_marked_id", lambda e: -100111 if e.id == 111 else -100222)
+    monkeypatch.setattr(chats, "get_entity_type", lambda e: "Channel")
+    monkeypatch.setattr(chats, "get_entity_filter_type", lambda e: "channel")
+
+    # The allowed chat sits below the first `limit` dialogs of the account
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-100111")
+
+    result = await chats.list_chats(limit=1, account=None)
+    parsed = json.loads(result).get("results", [])
+
+    assert [c["chat_id"] for c in parsed] == [-100111]
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from telegram_mcp.singleton import (
     session_identity,
 )
 import telegram_mcp.tools  # noqa: F401 - registers MCP tools via decorators
+from telegram_mcp.tools.folders import _snapshot_self_id, _stable_peer_id
 
 # Populated as each account's session lock is acquired; released in _main's
 # finally block so a lock is never held past this process's lifetime.
@@ -90,7 +91,7 @@ def _allowed_folder_title() -> str:
     return (os.getenv("TELEGRAM_ALLOWED_FOLDER") or "").strip()
 
 
-def _folder_chat_ids(filters, title: str) -> Optional[list[int]]:
+def _folder_chat_ids(filters, title: str, self_id=None) -> Optional[list[int]]:
     """Marked IDs of the chats added to the folder named `title`, or None if there is none.
 
     Only chats added to the folder by hand count. Rules such as "all groups" are not
@@ -98,14 +99,13 @@ def _folder_chat_ids(filters, title: str) -> Optional[list[int]]:
     """
     for folder in filters:
         folder_title = getattr(folder, "title", None)
-        if isinstance(folder_title, types.TextWithEntities):
-            folder_title = folder_title.text
+        folder_title = (
+            folder_title.text if isinstance(folder_title, TextWithEntities) else folder_title
+        )
         if folder_title != title:
             continue
-        peers = list(getattr(folder, "pinned_peers", [])) + list(
-            getattr(folder, "include_peers", [])
-        )
-        return sorted({utils.get_peer_id(peer) for peer in peers})
+        peers = list(folder.pinned_peers) + list(folder.include_peers)
+        return sorted({_stable_peer_id(peer, self_id) for peer in peers})
     return None
 
 
@@ -113,7 +113,7 @@ async def _sync_folder_allowlist(title: str) -> None:
     """Point TELEGRAM_ALLOWED_CHAT_IDS at the chats of the folder named `title`.
 
     The allowlist is read from the environment on every check, so the change applies
-    without a restart. A missing or empty folder hides every chat. A failed request
+    without a restart. A missing or empty folder hides every chat. A failed read
     keeps the previous list, which is deny-all until the first successful sync.
     """
     cl = clients.get("default")
@@ -121,10 +121,11 @@ async def _sync_folder_allowlist(title: str) -> None:
         return
     try:
         result = await cl(functions.messages.GetDialogFiltersRequest())
+        self_id = await _snapshot_self_id(cl, result.filters)
+        chat_ids = _folder_chat_ids(result.filters, title, self_id)
     except Exception as exc:
         print(f"Folder allowlist sync failed: {exc}", file=sys.stderr)
         return
-    chat_ids = _folder_chat_ids(getattr(result, "filters", result), title)
     if chat_ids is None:
         print(f"Folder '{title}' not found; every chat is hidden.", file=sys.stderr)
     value = ",".join(str(chat_id) for chat_id in chat_ids or []) or _FOLDER_ALLOWLIST_DENY_ALL

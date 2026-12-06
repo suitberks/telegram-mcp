@@ -81,14 +81,7 @@ async def _periodic_catch_up(interval: float) -> None:
                 print(f"Update catch-up failed for '{label}': {exc}", file=sys.stderr)
 
 
-_FOLDER_ALLOWLIST_INTERVAL = 60.0
-# A marked ID no chat has: an allowlist of only this entry hides every chat.
-_FOLDER_ALLOWLIST_DENY_ALL = "0"
-
-
-def _allowed_folder_title() -> str:
-    """Title of the folder that drives the chat allowlist (TELEGRAM_ALLOWED_FOLDER); "" = off."""
-    return (os.getenv("TELEGRAM_ALLOWED_FOLDER") or "").strip()
+_SCOPE_FOLDER_INTERVAL = 60.0
 
 
 def _folder_chat_ids(filters, title: str, self_id=None) -> Optional[list[int]]:
@@ -109,49 +102,62 @@ def _folder_chat_ids(filters, title: str, self_id=None) -> Optional[list[int]]:
     return None
 
 
-async def _sync_folder_allowlist(title: str) -> None:
-    """Point TELEGRAM_ALLOWED_CHAT_IDS at the chats of the folder named `title`.
+async def _sync_scope_folder(scope) -> None:
+    """Refresh the chats a scope's folder allows.
 
-    The allowlist is read from the environment on every check, so the change applies
-    without a restart. A missing or empty folder hides every chat. A failed read
-    keeps the previous list, which is deny-all until the first successful sync.
+    Chat checks read the scope on every call, so the change applies without a
+    restart. A missing folder leaves only the scope's own chats. A failed read
+    keeps the previous list, which allows no folder chats until the first sync.
     """
-    cl = clients.get("default")
+    cl = clients.get(scope.account)
     if cl is None or not cl.is_connected():
         return
     try:
         result = await cl(functions.messages.GetDialogFiltersRequest())
         self_id = await _snapshot_self_id(cl, result.filters)
-        chat_ids = _folder_chat_ids(result.filters, title, self_id)
+        chat_ids = _folder_chat_ids(result.filters, scope.folder, self_id)
     except Exception as exc:
-        print(f"Folder allowlist sync failed: {exc}", file=sys.stderr)
+        print(f"Scope '{scope.name}' folder sync failed: {exc}", file=sys.stderr)
         return
+    folder_chat_ids = tuple(chat_ids or ())
+    if scope.folder_chat_ids == folder_chat_ids:
+        return
+    scope.folder_chat_ids = folder_chat_ids
     if chat_ids is None:
-        print(f"Folder '{title}' not found; every chat is hidden.", file=sys.stderr)
-    value = ",".join(str(chat_id) for chat_id in chat_ids or []) or _FOLDER_ALLOWLIST_DENY_ALL
-    if os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS") != value:
-        os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] = value
-        print(f"Folder '{title}' allows {len(chat_ids or [])} chat(s).", file=sys.stderr)
+        print(f"Scope '{scope.name}': folder '{scope.folder}' not found.", file=sys.stderr)
+    else:
+        print(
+            f"Scope '{scope.name}': folder '{scope.folder}' allows {len(chat_ids)} chat(s).",
+            file=sys.stderr,
+        )
 
 
-async def _periodic_folder_allowlist(title: str, interval: float) -> None:
-    """Re-read the allowlist folder every `interval` seconds."""
+async def _periodic_scope_folders(interval: float) -> None:
+    """Re-read every scope's folder every `interval` seconds."""
     while True:
         await asyncio.sleep(interval)
-        await _sync_folder_allowlist(title)
+        for scope in available_scopes():
+            if scope.folder:
+                await _sync_scope_folder(scope)
 
 
-async def _start_folder_allowlist() -> None:
-    """Read the allowlist folder before serving, then keep it in sync; no-op when unset.
+async def _start_scopes() -> None:
+    """Check the scopes' accounts, read their folders before serving, then keep them in sync.
 
-    The folder replaces any TELEGRAM_ALLOWED_CHAT_IDS. Until it is read, every chat is hidden.
+    No-op without TELEGRAM_SCOPES_FILE.
     """
-    title = _allowed_folder_title()
-    if not title:
+    if not scopes_enabled():
         return
-    os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] = _FOLDER_ALLOWLIST_DENY_ALL
-    await _sync_folder_allowlist(title)
-    asyncio.create_task(_periodic_folder_allowlist(title, _FOLDER_ALLOWLIST_INTERVAL))
+    scopes = available_scopes()
+    unknown = sorted({scope.account for scope in scopes} - set(clients))
+    if unknown:
+        raise ValueError(f"Scopes use accounts that are not connected: {', '.join(unknown)}")
+    for scope in scopes:
+        if scope.folder:
+            await _sync_scope_folder(scope)
+    asyncio.create_task(_periodic_scope_folders(_SCOPE_FOLDER_INTERVAL))
+    names = ", ".join(scope.name for scope in scopes)
+    print(f"Serving {len(scopes)} scope(s): {names}", file=sys.stderr)
 
 
 _MIN_CONNECTION_CHECK_INTERVAL = 30.0
@@ -458,7 +464,7 @@ async def _main() -> None:
         if catch_up_interval:
             asyncio.create_task(_periodic_catch_up(catch_up_interval))
 
-        await _start_folder_allowlist()
+        await _start_scopes()
 
         transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
 

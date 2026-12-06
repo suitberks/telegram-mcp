@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from telegram_mcp.media_links import MEDIA_ROUTE_PREFIX, UPLOAD_ROUTE_PREFIX
+from telegram_mcp.scopes import _REQUEST_SCOPE, scope_by_code, scopes_enabled
 from telegram_mcp.transport.protocol import (
     DEFAULT_PROTOCOL_VERSION,
     LATEST_PROTOCOL_VERSION,
@@ -246,6 +247,48 @@ class ProtocolNegotiationMiddleware:
         await self.app(scope, receive, send_with_protocol_header)
 
 
+class ScopeRoutingMiddleware:
+    """ASGI middleware that serves every scope at ``/<code>/mcp``.
+
+    The path's scope is pinned for the whole request (a ContextVar the stateless
+    MCP handler inherits) and the path is rewritten to the plain MCP endpoint.
+    ``/mcp`` stays the catalog of every scope; any other path gets 404.
+    """
+
+    def __init__(self, app: ASGIApp, mcp_path: str = "/mcp"):
+        self.app = app
+        self.mcp_path = mcp_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path == self.mcp_path or path.startswith(
+            (self.mcp_path + "/", MEDIA_ROUTE_PREFIX, UPLOAD_ROUTE_PREFIX)
+        ):
+            await self.app(scope, receive, send)
+            return
+        code, _, rest = path.lstrip("/").partition("/")
+        pinned = scope_by_code(code)
+        rest = "/" + rest
+        if pinned is None or not (rest == self.mcp_path or rest.startswith(self.mcp_path + "/")):
+            await Response("Not Found", status_code=404)(scope, receive, send)
+            return
+        token = _REQUEST_SCOPE.set(pinned)
+        try:
+            await self.app({**scope, "path": rest, "raw_path": rest.encode()}, receive, send)
+        finally:
+            _REQUEST_SCOPE.reset(token)
+
+
+def with_scopes(app: ASGIApp, mcp_instance: Any) -> ASGIApp:
+    """Route ``/<code>/mcp`` to scopes when TELEGRAM_SCOPES_FILE configures them."""
+    if not scopes_enabled():
+        return app
+    return ScopeRoutingMiddleware(app, mcp_instance.settings.streamable_http_path)
+
+
 def patch_fastmcp_streamable_http() -> None:
     """Patch FastMCP.streamable_http_app to enforce MCP 2026-07-28 protocol negotiation."""
     try:
@@ -260,7 +303,7 @@ def patch_fastmcp_streamable_http() -> None:
             from telegram_mcp.transport.event_http import with_events
 
             app = original_streamable_http_app(self, *args, **kwargs)
-            return ProtocolNegotiationMiddleware(with_events(app, self), self)
+            return with_scopes(ProtocolNegotiationMiddleware(with_events(app, self), self), self)
 
         original_sse_app = FastMCP.sse_app
 
@@ -295,8 +338,8 @@ def create_streamable_http_app(mcp_instance: Any) -> Any:
 
     app = mcp_instance.streamable_http_app()
     # If not already wrapped via monkeypatch
-    if not isinstance(app, ProtocolNegotiationMiddleware):
-        app = ProtocolNegotiationMiddleware(app, mcp_instance)
+    if not isinstance(app, (ProtocolNegotiationMiddleware, ScopeRoutingMiddleware)):
+        app = with_scopes(ProtocolNegotiationMiddleware(app, mcp_instance), mcp_instance)
     return app
 
 

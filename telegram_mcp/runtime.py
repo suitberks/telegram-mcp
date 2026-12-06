@@ -71,6 +71,16 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
 from telegram_mcp.account_labels import canonical_account_label
+from telegram_mcp.scopes import (
+    DENY_ALL,
+    active_scope,
+    available_scopes,
+    find_scope,
+    resolve_scope,
+    scope_error,
+    scopes_enabled,
+    _CURRENT_SCOPE,
+)
 from telegram_mcp.floodgate import (
     FloodCircuitBreaker,
     RateLimitSpec,
@@ -895,7 +905,9 @@ clients: dict[str, TelegramClient] = _discover_accounts()
 
 
 def get_client(account: str = None) -> TelegramClient:
-    """Resolve account label to TelegramClient."""
+    """Resolve account label to TelegramClient; with scopes, `account` names the scope."""
+    if scopes_enabled():
+        return clients[resolve_scope(account).account]
     if account is None:
         if len(clients) == 1:
             return next(iter(clients.values()))
@@ -909,8 +921,32 @@ def get_client(account: str = None) -> TelegramClient:
 
 
 def is_multi_mode() -> bool:
-    """Return True when more than one account is configured."""
-    return len(clients) > 1
+    """Return True when more than one account (with scopes: scope) is available."""
+    return len(account_labels()) > 1
+
+
+# Events (wait_for_*, the incoming feed, MCP Events) are not split by scope yet, so
+# with scopes configured they are refused instead of leaking another scope's chats.
+SCOPED_EVENTS_UNAVAILABLE = "Error: events are not available when scopes are configured."
+
+
+def account_labels() -> list[str]:
+    """Values a tool's `account` argument accepts: scope names with scopes, else account labels."""
+    if scopes_enabled():
+        return [scope.name for scope in available_scopes()]
+    return list(clients)
+
+
+def _gate_account_label(account: Optional[str]) -> Optional[str]:
+    """The Telegram account a call runs on, for floodgate keys; None when it is unknown."""
+    if scopes_enabled():
+        scope = find_scope(account)
+        return scope.account if scope is not None else None
+    if account is not None:
+        return canonical_account_label(account)
+    if not is_multi_mode() and clients:
+        return next(iter(clients))
+    return None
 
 
 _chat_policy_targets: ContextVar = ContextVar("chat_policy_targets", default=())
@@ -1110,11 +1146,7 @@ def with_account(readonly=False, *, returns_chat_data=False):
                 # multi-mode fan-out path the label is only known per account, so
                 # the top-level check is skipped (_call_for gates each label).
                 # The canonical label is what every gate/breaker/state key uses.
-                gate_label = None
-                if account is not None:
-                    gate_label = canonical_account_label(account)
-                elif not is_multi_mode() and clients:
-                    gate_label = next(iter(clients))
+                gate_label = _gate_account_label(account)
                 defer = _floodgate_defer(fn.__name__, gate_label) if gate_label else None
                 if defer is not None:
                     seconds, suspended = defer
@@ -1125,9 +1157,15 @@ def with_account(readonly=False, *, returns_chat_data=False):
                     return _floodgate_rate_limited_message(fn.__name__, seconds)
 
                 account_token = _CURRENT_ACCOUNT.set(gate_label)
+                scope_token = None
                 try:
                     # Explicit account OR single-mode -> call once
                     if account is not None or not is_multi_mode():
+                        if scopes_enabled():
+                            scope = find_scope(account)
+                            if scope is None:
+                                return f"Error: {scope_error(account)}"
+                            scope_token = _CURRENT_SCOPE.set(scope)
                         result = None
                         try:
                             result = await fn(*args, **kwargs)
@@ -1139,16 +1177,20 @@ def with_account(readonly=False, *, returns_chat_data=False):
 
                     # account is None AND multi-mode
                     if not readonly:
-                        labels = ", ".join(clients.keys())
+                        labels = ", ".join(account_labels())
                         return f"Error: 'account' is required. Available accounts: {labels}"
 
                     # Read-only fan-out to all accounts concurrently
                     async def _call_for(label):
                         kw = dict(kwargs)
                         kw["account"] = label
-                        inner_account_token = _CURRENT_ACCOUNT.set(label)
+                        inner_gate_label = _gate_account_label(label)
+                        inner_account_token = _CURRENT_ACCOUNT.set(inner_gate_label)
+                        inner_scope_token = (
+                            _CURRENT_SCOPE.set(resolve_scope(label)) if scopes_enabled() else None
+                        )
                         try:
-                            per_account_defer = _floodgate_defer(fn.__name__, label)
+                            per_account_defer = _floodgate_defer(fn.__name__, inner_gate_label)
                             if per_account_defer is not None:
                                 seconds, suspended = per_account_defer
                                 logger.warning(
@@ -1158,7 +1200,7 @@ def with_account(readonly=False, *, returns_chat_data=False):
                                 # Not failed: pacing is not an error, and a deferral
                                 # on every account must not raise a ToolError.
                                 if not suspended:
-                                    _floodgate_settle(fn.__name__, label, "")
+                                    _floodgate_settle(fn.__name__, inner_gate_label, "")
                                 return (
                                     label,
                                     _floodgate_rate_limited_message(fn.__name__, seconds),
@@ -1172,12 +1214,16 @@ def with_account(readonly=False, *, returns_chat_data=False):
                                 result = str(error)
                                 failed = True
                             finally:
-                                _floodgate_settle(fn.__name__, label, result)
+                                _floodgate_settle(fn.__name__, inner_gate_label, result)
                             return label, result, failed
                         finally:
+                            if inner_scope_token is not None:
+                                _CURRENT_SCOPE.reset(inner_scope_token)
                             _CURRENT_ACCOUNT.reset(inner_account_token)
 
-                    results = await asyncio.gather(*(_call_for(label) for label in clients))
+                    results = await asyncio.gather(
+                        *(_call_for(label) for label in account_labels())
+                    )
                     if all(failed for _, _, failed in results):
                         raise ToolError(
                             "\n\n".join(f"[{label}]\n{result}" for label, result, _ in results)
@@ -1193,6 +1239,8 @@ def with_account(readonly=False, *, returns_chat_data=False):
                         )
                     return account_labelled_content
                 finally:
+                    if scope_token is not None:
+                        _CURRENT_SCOPE.reset(scope_token)
                     _CURRENT_ACCOUNT.reset(account_token)
             finally:
                 _chat_policy_action.reset(token)
@@ -1517,11 +1565,19 @@ def _load_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
 ALLOWED_CHAT_IDS = _load_allowed_chat_ids()
 
 
+def _effective_allowlist_raw() -> Optional[str]:
+    """TELEGRAM_ALLOWED_CHAT_IDS, or with scopes the active scope's chats (DENY_ALL without one)."""
+    if scopes_enabled():
+        scope = active_scope()
+        return scope.allowed_chat_ids() if scope is not None else DENY_ALL
+    return os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
+
+
 def get_effective_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
     """Return the currently effective set of allowed chat IDs, or None if allowlist is disabled."""
-    env_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
-    if env_raw is not None:
-        return _parse_allowed_chat_ids(env_raw, allow_topics=True)
+    raw = _effective_allowlist_raw()
+    if raw is not None:
+        return _parse_allowed_chat_ids(raw, allow_topics=True)
     return ALLOWED_CHAT_IDS
 
 
@@ -1564,7 +1620,7 @@ def _parse_allowed_topics(raw: Optional[str]) -> _TopicLimits:
 
 
 def _effective_allowed_topics() -> _TopicLimits:
-    return _parse_allowed_topics(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"))
+    return _parse_allowed_topics(_effective_allowlist_raw())
 
 
 def is_topic_allowlist_enabled() -> bool:

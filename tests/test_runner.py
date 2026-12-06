@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from telegram_mcp import runner
+from telegram_mcp import runner, scopes
+from telegram_mcp.scopes import Scope
 import telegram_mcp.runtime as runtime_module
 
 
@@ -777,22 +778,6 @@ async def test_periodic_catch_up_skips_disconnected_clients_and_survives_errors(
     assert failing.catch_ups >= 2  # an error does not stop the loop
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        (None, ""),
-        ("", ""),
-        ("  Пептиды  ", "Пептиды"),
-    ],
-)
-def test_allowed_folder_title(monkeypatch, raw, expected):
-    if raw is None:
-        monkeypatch.delenv("TELEGRAM_ALLOWED_FOLDER", raising=False)
-    else:
-        monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDER", raw)
-    assert runner._allowed_folder_title() == expected
-
-
 def _folder(title, include=(), pinned=(), exclude=()):
     return runner.types.DialogFilter(
         id=2,
@@ -850,78 +835,99 @@ class _FolderClient:
         return SimpleNamespace(id=777)
 
 
-@pytest.mark.asyncio
-async def test_sync_folder_allowlist_applies_folder_chats(monkeypatch):
-    folder = _folder(
-        "Пептиды", include=[runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1)]
+def _scope(folder="Пептиды", chats=(), account="andrew"):
+    return Scope(
+        name="peptides",
+        code="pepcode123",
+        description="",
+        account=account,
+        folder=folder,
+        chats=chats,
     )
-    monkeypatch.setattr(runner, "clients", {"default": _FolderClient([folder])})
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", runner._FOLDER_ALLOWLIST_DENY_ALL)
 
-    await runner._sync_folder_allowlist("Пептиды")
 
-    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155"
-    assert runtime_module.is_chat_allowed(-1003761286155)
-    assert not runtime_module.is_chat_allowed(-1005819785673)
+def _channel(channel_id):
+    return runner.types.InputPeerChannel(channel_id=channel_id, access_hash=1)
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_folder_applies_folder_chats(monkeypatch):
+    scope = _scope(chats=("-1002",))
+    folder = _folder("Пептиды", include=[_channel(3761286155)])
+    monkeypatch.setattr(runner, "clients", {"andrew": _FolderClient([folder])})
+
+    await runner._sync_scope_folder(scope)
+
+    assert scope.folder_chat_ids == (-1003761286155,)
+    assert scope.allowed_chat_ids() == "-1002,-1003761286155"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filters", [[], [_folder("Пептиды")]])
-async def test_sync_folder_allowlist_hides_every_chat_without_folder_chats(monkeypatch, filters):
-    monkeypatch.setattr(runner, "clients", {"default": _FolderClient(filters)})
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1003761286155")
+async def test_sync_scope_folder_leaves_only_own_chats_without_folder_chats(monkeypatch, filters):
+    scope = _scope(chats=("-1002",))
+    scope.folder_chat_ids = (-1003761286155,)
+    monkeypatch.setattr(runner, "clients", {"andrew": _FolderClient(filters)})
 
-    await runner._sync_folder_allowlist("Пептиды")
+    await runner._sync_scope_folder(scope)
 
-    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == runner._FOLDER_ALLOWLIST_DENY_ALL
-    assert not runtime_module.is_chat_allowed(-1003761286155)
-
-
-@pytest.mark.asyncio
-async def test_sync_folder_allowlist_allows_saved_messages_in_the_folder(monkeypatch):
-    folder = _folder(
-        "Пептиды",
-        include=[
-            runner.types.InputPeerSelf(),
-            runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1),
-        ],
-    )
-    monkeypatch.setattr(runner, "clients", {"default": _FolderClient([folder])})
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", runner._FOLDER_ALLOWLIST_DENY_ALL)
-
-    await runner._sync_folder_allowlist("Пептиды")
-
-    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155,777"
+    assert scope.folder_chat_ids == ()
+    assert scope.allowed_chat_ids() == "-1002"
 
 
 @pytest.mark.asyncio
-async def test_sync_folder_allowlist_keeps_previous_list_when_request_fails(monkeypatch):
+async def test_sync_scope_folder_allows_saved_messages_in_the_folder(monkeypatch):
+    scope = _scope()
+    folder = _folder("Пептиды", include=[runner.types.InputPeerSelf(), _channel(3761286155)])
+    monkeypatch.setattr(runner, "clients", {"andrew": _FolderClient([folder])})
+
+    await runner._sync_scope_folder(scope)
+
+    assert scope.allowed_chat_ids() == "-1003761286155,777"
+
+
+@pytest.mark.asyncio
+async def test_sync_scope_folder_keeps_previous_chats_when_request_fails(monkeypatch):
+    scope = _scope()
+    scope.folder_chat_ids = (-1003761286155,)
     monkeypatch.setattr(
-        runner, "clients", {"default": _FolderClient(error=ConnectionError("gone"))}
+        runner, "clients", {"andrew": _FolderClient(error=ConnectionError("gone"))}
     )
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1003761286155")
 
-    await runner._sync_folder_allowlist("Пептиды")
+    await runner._sync_scope_folder(scope)
 
-    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155"
+    assert scope.folder_chat_ids == (-1003761286155,)
 
 
 @pytest.mark.asyncio
-async def test_periodic_folder_allowlist_picks_up_folder_changes(monkeypatch):
-    client = _FolderClient([_folder("Пептиды")])
-    monkeypatch.setattr(runner, "clients", {"default": client})
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", runner._FOLDER_ALLOWLIST_DENY_ALL)
+async def test_sync_scope_folder_reads_the_scope_account_only(monkeypatch):
+    scope = _scope(account="second")
+    monkeypatch.setattr(
+        runner,
+        "clients",
+        {
+            "andrew": _FolderClient([_folder("Пептиды", include=[_channel(1)])]),
+            "second": _FolderClient([_folder("Пептиды", include=[_channel(2)])]),
+        },
+    )
 
-    task = asyncio.create_task(runner._periodic_folder_allowlist("Пептиды", 0.01))
-    client.filters = [
-        _folder(
-            "Пептиды",
-            include=[runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1)],
-        )
-    ]
+    await runner._sync_scope_folder(scope)
+
+    assert scope.folder_chat_ids == (-1000000000002,)
+
+
+@pytest.mark.asyncio
+async def test_periodic_scope_folders_pick_up_folder_changes(monkeypatch):
+    scope = _scope()
+    client = _FolderClient([_folder("Пептиды")])
+    monkeypatch.setattr(runner, "clients", {"andrew": client})
+    monkeypatch.setattr(scopes, "SCOPES", {"peptides": scope})
+
+    task = asyncio.create_task(runner._periodic_scope_folders(0.01))
+    client.filters = [_folder("Пептиды", include=[_channel(3761286155)])]
 
     async def _added():
-        while os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] != "-1003761286155":
+        while scope.folder_chat_ids != (-1003761286155,):
             await asyncio.sleep(0.01)
 
     await asyncio.wait_for(_added(), timeout=5)
@@ -930,35 +936,35 @@ async def test_periodic_folder_allowlist_picks_up_folder_changes(monkeypatch):
         await task
 
 
-async def _no_periodic_folder_allowlist(title, interval):
+async def _no_periodic_scope_folders(interval):
     return None
 
 
 @pytest.mark.asyncio
-async def test_start_folder_allowlist_replaces_static_list_with_folder_chats(monkeypatch):
-    folder = _folder(
-        "Пептиды", include=[runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1)]
-    )
-    monkeypatch.setattr(runner, "clients", {"default": _FolderClient([folder])})
-    monkeypatch.setattr(runner, "_periodic_folder_allowlist", _no_periodic_folder_allowlist)
-    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDER", "Пептиды")
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "-1005819785673")
+async def test_start_scopes_reads_folders_before_serving(monkeypatch):
+    scope = _scope()
+    folder = _folder("Пептиды", include=[_channel(3761286155)])
+    monkeypatch.setattr(runner, "clients", {"andrew": _FolderClient([folder])})
+    monkeypatch.setattr(scopes, "SCOPES", {"peptides": scope})
+    monkeypatch.setattr(runner, "_periodic_scope_folders", _no_periodic_scope_folders)
 
-    await runner._start_folder_allowlist()
+    await runner._start_scopes()
 
-    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155"
+    assert scope.folder_chat_ids == (-1003761286155,)
 
 
 @pytest.mark.asyncio
-async def test_start_folder_allowlist_hides_every_chat_when_first_read_fails(monkeypatch):
-    monkeypatch.setattr(
-        runner, "clients", {"default": _FolderClient(error=ConnectionError("gone"))}
-    )
-    monkeypatch.setattr(runner, "_periodic_folder_allowlist", _no_periodic_folder_allowlist)
-    monkeypatch.setenv("TELEGRAM_ALLOWED_FOLDER", "Пептиды")
-    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "")
+async def test_start_scopes_refuses_a_scope_on_an_unknown_account(monkeypatch):
+    monkeypatch.setattr(runner, "clients", {"andrew": _FolderClient([])})
+    monkeypatch.setattr(scopes, "SCOPES", {"peptides": _scope(account="missing")})
 
-    await runner._start_folder_allowlist()
+    with pytest.raises(ValueError, match="missing"):
+        await runner._start_scopes()
 
-    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == runner._FOLDER_ALLOWLIST_DENY_ALL
-    assert not runtime_module.is_chat_allowed(-1003761286155)
+
+@pytest.mark.asyncio
+async def test_start_scopes_is_a_no_op_without_scopes(monkeypatch):
+    monkeypatch.setattr(scopes, "SCOPES", {})
+    monkeypatch.setattr(runner, "_periodic_scope_folders", _no_periodic_scope_folders)
+
+    await runner._start_scopes()

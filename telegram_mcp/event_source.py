@@ -84,10 +84,19 @@ def _common_properties():
     }
 
 
+def refuse_with_scopes():
+    """Events are not split by scope yet: refuse them while scopes are configured."""
+    from telegram_mcp import runtime as rt
+
+    if rt.scopes_enabled():
+        raise EventError("Events are not available when scopes are configured.")
+
+
 async def normalize_arguments(arguments, *, resolve=True):
     from telegram_mcp import runtime as rt
     from telegram_mcp.account_labels import canonical_account_label
 
+    refuse_with_scopes()
     if not isinstance(arguments, dict) or set(arguments) - {
         "account",
         "chat_id",
@@ -141,6 +150,8 @@ async def _resolve_chat(chat_id, account):
 def event_allowed(args, record):
     from telegram_mcp import runtime as rt
 
+    if rt.scopes_enabled():
+        return False
     if args["account"] not in rt.clients:
         return False
     if record.get("account") != args["account"]:

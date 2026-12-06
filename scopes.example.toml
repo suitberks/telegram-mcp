@@ -1,0 +1,14 @@
+# Scopes for TELEGRAM_SCOPES_FILE: each one is served at /<code>/mcp, and every
+# scope is available on /mcp under its name (the `account` argument of a tool).
+
+[scopes.peptides]
+code = "k7f3q9xw2m"
+description = "Peptide supplier chats and communities"
+account = "andrew"
+folder = "Пептиды"
+
+[scopes.work]
+code = "p2vx8nq4ce"
+description = "Work groups"
+account = "andrew"
+chats = ["-1001234567890", "@team_channel", "-1009876543210:163"]

@@ -955,15 +955,26 @@ IDs. It applies to `mark_messages_read`, including dry runs, `mark_as_read`, and
 `mark_topic_as_read` across all accounts. An empty or invalid list disables these methods.
 Leaving it unset preserves the existing read-status behavior.
 
-### Folder allowlist
+### Scopes
 
-To manage the allowlist from Telegram itself, name a chat folder in `TELEGRAM_ALLOWED_FOLDER`:
+A scope is a named view of one account limited to a chat folder and/or chosen chats. Point `TELEGRAM_SCOPES_FILE` at a TOML file (see `scopes.example.toml`):
 
-```env
-TELEGRAM_ALLOWED_FOLDER=Work
+```toml
+[scopes.peptides]
+code = "k7f3q9xw2m"                 # random; the scope is served at /<code>/mcp
+description = "Peptide supplier chats and communities"
+account = "andrew"                  # label of TELEGRAM_SESSION_NAME_ANDREW / _STRING_ANDREW
+folder = "Пептиды"                  # chats added to this folder by hand
+chats = ["-1001234567890", "-1009876543210:163"]  # TELEGRAM_ALLOWED_CHAT_IDS syntax
 ```
 
-The server reads the folder before it starts serving and again every 60 seconds, and replaces `TELEGRAM_ALLOWED_CHAT_IDS` with the marked IDs of the chats added to it, so adding or removing a chat takes effect within a minute without a restart. Only chats added to the folder by hand count: rules such as "all groups" are not expanded, and excluded chats are never allowed. A missing or empty folder hides every chat, and so does a failed first read; a later failed read keeps the previous list. It applies to the default account.
+With scopes configured:
+
+- **Chats.** Every chat check uses the scope a call runs in; `TELEGRAM_ALLOWED_CHAT_IDS` is ignored. A scope allows its `chats` plus the chats added to its folder by hand (rules such as "all groups" are not expanded). Folders are read before the server starts serving and again every 60 seconds, so adding or removing a chat takes effect without a restart. A missing folder leaves only the scope's `chats`; a failed read keeps the previous list.
+- **Accounts.** The `account` argument of every tool names a scope, never an account. `list_scopes` describes the scopes (name, code, description, rules) and `list_accounts` lists them too.
+- **HTTP.** `/<code>/mcp` serves one scope: other scopes do not exist there. `/mcp` serves all of them: read-only tools called without `account` run in every scope, and a call outside any scope sees no chats. Any other path gets 404. Over stdio and SSE every scope is available, like on `/mcp`.
+- **Events.** `wait_for_events`, `wait_for_new_message`, `wait_for_settled_message`, the incoming feed and MCP Events are not split by scope yet and are refused.
+- **Startup.** The server refuses to start when a scope names an account that is not connected. The file needs Python 3.11 or newer.
 
 ### Forum topics
 

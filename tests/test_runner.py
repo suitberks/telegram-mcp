@@ -826,6 +826,12 @@ def test_folder_chat_ids_is_none_without_a_matching_folder():
     assert runner._folder_chat_ids([runner.types.DialogFilterDefault()], "Пептиды") is None
 
 
+def test_folder_chat_ids_resolves_saved_messages_to_own_id():
+    folder = _folder("Пептиды", include=[runner.types.InputPeerSelf()])
+
+    assert runner._folder_chat_ids([folder], "Пептиды", self_id=777) == [777]
+
+
 class _FolderClient:
     def __init__(self, filters=None, error=None, connected=True):
         self.filters = filters
@@ -839,6 +845,9 @@ class _FolderClient:
         if self.error:
             raise self.error
         return SimpleNamespace(filters=self.filters)
+
+    async def get_me(self):
+        return SimpleNamespace(id=777)
 
 
 @pytest.mark.asyncio
@@ -866,6 +875,23 @@ async def test_sync_folder_allowlist_hides_every_chat_without_folder_chats(monke
 
     assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == runner._FOLDER_ALLOWLIST_DENY_ALL
     assert not runtime_module.is_chat_allowed(-1003761286155)
+
+
+@pytest.mark.asyncio
+async def test_sync_folder_allowlist_allows_saved_messages_in_the_folder(monkeypatch):
+    folder = _folder(
+        "Пептиды",
+        include=[
+            runner.types.InputPeerSelf(),
+            runner.types.InputPeerChannel(channel_id=3761286155, access_hash=1),
+        ],
+    )
+    monkeypatch.setattr(runner, "clients", {"default": _FolderClient([folder])})
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", runner._FOLDER_ALLOWLIST_DENY_ALL)
+
+    await runner._sync_folder_allowlist("Пептиды")
+
+    assert os.environ["TELEGRAM_ALLOWED_CHAT_IDS"] == "-1003761286155,777"
 
 
 @pytest.mark.asyncio

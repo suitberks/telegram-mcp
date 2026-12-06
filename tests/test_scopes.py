@@ -290,7 +290,7 @@ def test_every_tool_with_an_account_argument_runs_through_with_account():
     import ast
     import glob
 
-    outside = set()
+    outside, refused = set(), set()
     for path in glob.glob(os.path.join(os.path.dirname(rt.__file__), "tools", "*.py")):
         with open(path, encoding="utf-8") as file:
             tree = ast.parse(file.read())
@@ -305,8 +305,13 @@ def test_every_tool_with_an_account_argument_runs_through_with_account():
                 and not any(d.startswith("with_account") for d in decorators)
             ):
                 outside.add(node.name)
+            if any(d.startswith("mcp.tool") for d in decorators) and (
+                "refused_with_scopes" in decorators
+            ):
+                refused.add(node.name)
 
     assert outside == {"wait_for_events", "wait_for_new_message", "wait_for_settled_message"}
+    assert outside < refused
 
 
 # ==============================================================================

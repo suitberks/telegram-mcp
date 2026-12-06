@@ -930,6 +930,18 @@ def is_multi_mode() -> bool:
 SCOPED_EVENTS_UNAVAILABLE = "Error: events are not available when scopes are configured."
 
 
+def refused_with_scopes(fn):
+    """Decorator for event tools: return SCOPED_EVENTS_UNAVAILABLE while scopes are configured."""
+
+    @wraps(fn)
+    async def wrapper(*args, **kwargs):
+        if scopes_enabled():
+            return SCOPED_EVENTS_UNAVAILABLE
+        return await fn(*args, **kwargs)
+
+    return wrapper
+
+
 def account_labels() -> list[str]:
     """Values a tool's `account` argument accepts: scope names with scopes, else account labels."""
     if scopes_enabled():
@@ -1566,7 +1578,7 @@ ALLOWED_CHAT_IDS = _load_allowed_chat_ids()
 
 
 def _effective_allowlist_raw() -> Optional[str]:
-    """TELEGRAM_ALLOWED_CHAT_IDS, or with scopes the active scope's chats (DENY_ALL without one)."""
+    """TELEGRAM_ALLOWED_CHAT_IDS; with scopes, the active scope's chats (DENY_ALL without one)."""
     if scopes_enabled():
         scope = active_scope()
         return scope.allowed_chat_ids() if scope is not None else DENY_ALL
